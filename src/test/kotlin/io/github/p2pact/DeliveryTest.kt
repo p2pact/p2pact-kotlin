@@ -131,6 +131,75 @@ class DeliveryTest {
     }
 
     /**
+     * A lost part with more than GOT_MAX parts sent after it: the receiver must still take the
+     * part its gap waits for, and the sender must not run GOT_MAX past it. Before, the receiver
+     * bounded the number of parts held above the gap: once GOT_MAX arrived it dropped every copy
+     * of the missing part, and delivery stopped for good while the session stayed alive.
+     */
+    @Test
+    fun gapPastGotMax() {
+        val a = Delivery()
+        val b = Delivery()
+        a.reliable = true // like TCP: no fast retransmit, the gap waits for the timer
+        val n = GOT_MAX + 2000
+        for (i in 0 until n) a.push("m$i".toByteArray(), false, 0)
+        val got = ArrayList<String>()
+        var now = SEC
+        var dropped = false
+        var step = 0
+        while (step++ < 20000 && got.size < n) {
+            now += 5 * MS
+            for (i in 0 until 256) {
+                val p = a.nextPacket(now, false) ?: break
+                if (!dropped) { // the first copy of part 1 is lost
+                    dropped = true
+                    continue
+                }
+                assertTrue(b.receive(now, p.plain) { m, _, _ -> got.add(String(m)) })
+                assertTrue("receiver holds ${b.got.size} parts", b.got.size <= GOT_MAX + 1)
+            }
+            while (true) {
+                val p = b.nextPacket(now, true) ?: break
+                if (p.plain.size <= 1) break
+                a.receive(now, p.plain) { _, _, _ -> }
+                if (b.ackDue == 0L) break
+            }
+        }
+        assertEquals("recvAck=${b.recvAck} got=${b.got.size} inflight=${a.inflight.size} queue=${a.queue.size}", n, got.size)
+        for ((i, m) in got.withIndex()) assertEquals("m$i", m)
+    }
+
+    /**
+     * The receiver alone (an old sender runs ahead): the part at recvAck is taken even with
+     * GOT_MAX-1 parts held above it, and a part GOT_MAX past it is dropped.
+     */
+    @Test
+    fun receiveWindow() {
+        val a = Delivery()
+        val b = Delivery()
+        a.reliable = true
+        for (i in 0 until GOT_MAX + 1) a.push(byteArrayOf(i.toByte()), false, 0)
+        val pkts = ArrayList<ByteArray>()
+        val now = SEC
+        while (pkts.size < GOT_MAX + 1) {
+            val p = a.nextPacket(now, false)
+            if (p == null) { // the window: let everything sent so far count as acked
+                a.inflight.clear()
+                a.inflightBytes = 0
+                continue
+            }
+            pkts.add(p.plain)
+        }
+        var n = 0
+        for (p in pkts.drop(1)) b.receive(now, p) { _, _, _ -> n++ }
+        assertEquals("held ${b.got.size}, recvAck ${b.recvAck}", GOT_MAX - 1, b.got.size)
+        assertEquals(1L, b.recvAck)
+        b.receive(now, pkts[0]) { _, _, _ -> n++ }
+        assertEquals((GOT_MAX + 1).toLong(), b.recvAck)
+        assertEquals(GOT_MAX, n)
+    }
+
+    /**
      * A timeout fired by a queue, not a loss: the ack of the first copy comes just after the
      * retransmission. It must not mark the parts sent between the copies lost, and it is a
      * round-trip sample, so the timer catches up with the queue (spec §5).

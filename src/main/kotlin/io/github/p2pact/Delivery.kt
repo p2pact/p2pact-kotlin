@@ -31,7 +31,11 @@ internal const val ACK_DELAY = 40 * MS
 internal const val CWND_START = 32.0 // parts in flight at first
 internal const val CWND_MIN = 32.0
 internal const val CWND_MAX = 4096.0
-internal const val GOT_MAX = 8192 // parts held above the first gap
+// how far past the first gap a part may be: the receiver drops parts at recvAck+GOT_MAX and
+// beyond, the sender keeps new parts below its lowest unacked+GOT_MAX. (A bound on the number
+// of parts held would drop the very part the gap waits for once that many arrived above it,
+// and delivery would stop for good.)
+internal const val GOT_MAX = 8192
 internal const val MSG_MAX = 16 shl 20 // longer messages abort reassembly
 // how much of an application road's rate may be in flight: the first window on a slow link
 // (Bluetooth), and a bound on the queue in it that the timers wait behind
@@ -274,7 +278,7 @@ internal class Delivery {
             retry = true
             p.timer = p.sent != 0L // not taken as lost by an ack: the timer ran out
             lost(now)
-        } else if (queue.isNotEmpty() && canSend()) {
+        } else if (queue.isNotEmpty() && canSend() && (lowest == 0L || queue.first().seq - lowest < GOT_MAX)) {
             p = queue.removeFirst()
             inflight[p.seq] = p
             inflightBytes += p.data.size
@@ -447,7 +451,7 @@ internal class Delivery {
         // like TCP: ack at once every second part, and on anything out of order
         unacked++
         if (unacked >= 2 || seq != recvAck) ackDue = now
-        if (seq < recvAck || got.containsKey(seq) || got.size >= GOT_MAX) return true // duplicate, or too far ahead
+        if (seq < recvAck || got.containsKey(seq) || seq - recvAck >= GOT_MAX) return true // duplicate, or too far ahead
         got[seq] = RPart(b.copyOfRange(r.pos, b.size), flags and F_MORE != 0, flags and F_ZIP != 0, first, streamed, st, num)
         while (got.containsKey(recvAck)) recvAck++
         if (streamed) assemble(seq, deliver)
