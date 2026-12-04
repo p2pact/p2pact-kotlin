@@ -71,8 +71,47 @@ internal class RPart(
     var used = false
 }
 
+/**
+ * DropLog tells why input was thrown away, at most once per DROP_LOG_EVERY for each reason (key),
+ * with the number thrown away since the last line.
+ */
+internal class DropLog(var sink: ((String) -> Unit)? = null) {
+    private val at = HashMap<String, Long>()
+    private val count = HashMap<String, Int>()
+
+    /** note counts a drop under key; msg is built only when a line goes out. */
+    fun note(now: Long, key: String, msg: () -> String) {
+        val n = (count[key] ?: 0) + 1
+        val last = at[key]
+        if (last != null && now - last < DROP_LOG_EVERY) {
+            count[key] = n
+            return
+        }
+        at[key] = now
+        count[key] = 0
+        sink?.invoke("drop $key: ${msg()}" + if (n > 1) " (+${n - 1} since the last line)" else "")
+    }
+}
+
+internal const val DROP_LOG_EVERY = 10 * SEC
+
+/** STALL_AFTER: no progress for this long while the other device is heard — a pair reset (Node.stallReset). */
+internal const val STALL_AFTER = 10 * SEC
+
+/** STALL_RESET_GAP: the least time between two such resets for one device. */
+internal const val STALL_RESET_GAP = 30 * SEC
+
 /** Delivery is delivery to one device, both directions. */
 internal class Delivery {
+    /** drops logs what receive throws away; the sink is set by the node. */
+    val drops = DropLog()
+
+    /** lastProgress is when an inflight part was last acknowledged, or the first part went into an empty inflight (stall detection). */
+    var lastProgress = 0L
+
+    /** ignoreAcks: tests — the acks we receive are not taken, until the next reset. */
+    @Volatile var ignoreAcks = false
+
     var next = 1L // number of our next part
     var inflight = HashMap<Long, Part>()
     var queue = ArrayDeque<Part>()
@@ -213,6 +252,7 @@ internal class Delivery {
      * would answer a new call.
      */
     fun reset() {
+        ignoreAcks = false
         val pending = inflight.values.sortedBy { it.seq }.toMutableList()
         pending.addAll(queue)
         next = 1; inflight = HashMap(); queue = ArrayDeque(); inflightBytes = 0
@@ -280,6 +320,7 @@ internal class Delivery {
             lost(now)
         } else if (queue.isNotEmpty() && canSend() && (lowest == 0L || queue.first().seq - lowest < GOT_MAX)) {
             p = queue.removeFirst()
+            if (inflight.isEmpty()) lastProgress = now
             inflight[p.seq] = p
             inflightBytes += p.data.size
         }
@@ -351,13 +392,20 @@ internal class Delivery {
      * content is malformed.
      */
     fun receive(now: Long, b: ByteArray, deliver: (ByteArray, Boolean, Long) -> Unit): Boolean {
-        if (b.isEmpty()) return false
+        if (b.isEmpty()) {
+            drops.note(now, "empty") { "empty content" }
+            return false
+        }
         val flags = b[0].toInt() and 0xff
         val r = VarReader(b, 1)
         if (flags and F_ACK != 0) {
             val upto = r.uvarint()
             val count = r.uvarint()
-            if (!r.ok || count > 64) return false
+            if (!r.ok || count > 64) {
+                drops.note(now, "ack-malformed") { "bad ack header: ok=${r.ok} count=$count" }
+                return false
+            }
+            if (upto >= next) drops.note(now, "ack-unsent") { "ack up to $upto, but our next part is $next (desync?), inflight=${inflight.size}" }
             var done = 0
             var newest = 0L // the latest send time among the parts this ack covers
             fun ack(seq: Long) {
@@ -391,17 +439,21 @@ internal class Delivery {
                 }
                 inflight.remove(seq)
                 inflightBytes -= p.data.size
+                lastProgress = now
                 done++
             }
-            for (seq in inflight.keys.filter { it <= upto }) ack(seq)
+            if (!ignoreAcks) for (seq in inflight.keys.filter { it <= upto }) ack(seq)
             var beyond = 0L
             var cursor = upto + 1
             for (i in 0 until count) {
                 val gap = r.uvarint()
                 val run = r.uvarint()
-                if (!r.ok || run > GOT_MAX || gap > Int.MAX_VALUE) return false
+                if (!r.ok || run > GOT_MAX || gap > Int.MAX_VALUE) {
+                    drops.note(now, "ack-range") { "bad ack range: ok=${r.ok} gap=$gap run=$run recvAck=$recvAck" }
+                    return false
+                }
                 val start = cursor + gap
-                if (inflight.isNotEmpty()) for (seq in start until start + run) ack(seq)
+                if (inflight.isNotEmpty() && !ignoreAcks) for (seq in start until start + run) ack(seq)
                 beyond += run
                 cursor = start + run
             }
@@ -433,7 +485,10 @@ internal class Delivery {
         }
         if (flags and F_MSG == 0) return true
         val seq = r.uvarint()
-        if (!r.ok) return false
+        if (!r.ok) {
+            drops.note(now, "part-malformed") { "no part number" }
+            return false
+        }
         var first = false
         var streamed = false
         var st = 0L
@@ -441,7 +496,10 @@ internal class Delivery {
         if (flags and F_FIRST != 0) {
             st = r.uvarint()
             num = r.uvarint()
-            if (!r.ok) return false
+            if (!r.ok) {
+                drops.note(now, "part-malformed") { "no stream header, seq=$seq" }
+                return false
+            }
             first = true
             streamed = true
         } else if (flags and F_CONT != 0) {
@@ -451,7 +509,14 @@ internal class Delivery {
         // like TCP: ack at once every second part, and on anything out of order
         unacked++
         if (unacked >= 2 || seq != recvAck) ackDue = now
-        if (seq < recvAck || got.containsKey(seq) || seq - recvAck >= GOT_MAX) return true // duplicate, or too far ahead
+        if (seq < recvAck || got.containsKey(seq)) { // duplicate
+            drops.note(now, "part-dup") { "part $seq, recvAck=$recvAck, diff=${seq - recvAck}, held=${got.size}" }
+            return true
+        }
+        if (seq - recvAck >= GOT_MAX) { // too far ahead
+            drops.note(now, "part-window") { "part $seq, recvAck=$recvAck, diff=${seq - recvAck} >= $GOT_MAX, held=${got.size}" }
+            return true
+        }
         got[seq] = RPart(b.copyOfRange(r.pos, b.size), flags and F_MORE != 0, flags and F_ZIP != 0, first, streamed, st, num)
         while (got.containsKey(recvAck)) recvAck++
         if (streamed) assemble(seq, deliver)
@@ -521,6 +586,9 @@ internal class Delivery {
 
     /** stuck: a part was tried four times (the session looks dead). */
     fun stuck(): Boolean = inflight.values.any { it.tries >= 4 }
+
+    /** stalled: stuck, and nothing acknowledged for STALL_AFTER, whatever else the other device sends. */
+    fun stalled(now: Long): Boolean = !idle() && stuck() && now - lastProgress > STALL_AFTER
 }
 
 /** keepalive is a liveness packet content: flags only, not acknowledged. */

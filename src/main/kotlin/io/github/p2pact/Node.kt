@@ -113,6 +113,8 @@ private class PeerState(val addr: String) {
     var lastTS = 0L // timestamp of the last accepted handshake start
     var boot = 0L // the other device's boot id (from the handshake)
     var heard = false // it knows our boot id: sent us session data or answered our handshake
+    var bootOut = 0L // the boot id we tell this device instead of our own after a stall reset (0 — our own)
+    var stallAt = 0L // when we last reset the pair for a stall (0 — never)
     var lastInit = 0L
     var lastProbe = 0L // the direct roads were last tried while the session ran over a relay or an application road
     val calls = HashMap<Long, CompletableFuture<List<Any?>>>()
@@ -197,6 +199,11 @@ class Node(
     @Volatile var onGranted: ((peer: String, grants: List<Grant>) -> Unit)? = null
     /** onHello is called when a known device sends its hello. */
     @Volatile var onHello: ((String) -> Unit)? = null
+    /**
+     * onLog receives diagnostic lines: pair resets after a stall, and why incoming parts and
+     * packets were dropped (at most one line a 10 s per reason). On the callback thread.
+     */
+    @Volatile var onLog: ((String) -> Unit)? = null
     /** onHeld is called when messages from a device waited too long for a dictionary or its list, or were compressed with a dictionary the sender has dropped since, and were dropped. */
     @Volatile var onHeld: ((peer: String, held: Int) -> Unit)? = null
     /** allowDict decides whether a known device may fetch a dictionary (0.5); null — all may. */
@@ -1043,7 +1050,10 @@ class Node(
     }
 
     private fun onData(now: Long, pkt: ByteArray, from: Endpoint) {
-        if (pkt.size < DATA_HEADER + 16) return
+        if (pkt.size < DATA_HEADER + 16) {
+            dropLog.note(now, "data-short:${from.key}") { "data packet of ${pkt.size} bytes from ${from.key}" }
+            return
+        }
         val idx = u32(pkt, 1)
         val s = sessions[idx]
         if (s == null) {
@@ -1055,6 +1065,7 @@ class Node(
                 return
             }
             val k = from.key
+            dropLog.note(now, "data-unknown-session:$k") { "data for unknown session $idx from $k (answered with a reset)" }
             if (now - (resetAt[k] ?: 0L) >= 5 * SEC) {
                 resetAt[k] = now
                 from.road.send(from.addr, cat(byteArrayOf(P_RESET.toByte()), be32(idx)))
@@ -1062,8 +1073,15 @@ class Node(
             return
         }
         val cnt = u32(pkt, 5)
-        val plain = s.recv.decryptAt(cnt, pkt.copyOf(DATA_HEADER), pkt, DATA_HEADER) ?: return
-        if (!s.win.accept(cnt)) return
+        val plain = s.recv.decryptAt(cnt, pkt.copyOf(DATA_HEADER), pkt, DATA_HEADER)
+        if (plain == null) {
+            dropLog.note(now, "data-decrypt:${s.peer}") { "${s.peer.take(8)} decryption failed: session ${s.local}, packet $cnt, ${pkt.size} bytes" }
+            return
+        }
+        if (!s.win.accept(cnt)) {
+            dropLog.note(now, "data-replay:${s.peer}") { "${s.peer.take(8)} packet $cnt of session ${s.local} is a repeat or too old" }
+            return
+        }
         s.lastRecv = now
         if (current[s.peer] == null) current[s.peer] = s
         val ps = peerState(s.peer) ?: return
@@ -1092,7 +1110,7 @@ class Node(
         if (ts <= ps.lastTS || age > TS_SKEW || age < -TS_SKEW) return // a replay of an old start
         ps.lastTS = ts
         val local = newIndex()
-        val resp = h.writeMessage(be32(boot))
+        val resp = h.writeMessage(be32(bootFor(ps)))
         val (c1, c2) = h.ciphers ?: return
         val s = Session(peer, local, u32(pkt, 1), c2, c1, now)
         sessions[local] = s
@@ -1275,8 +1293,11 @@ class Node(
 
     /** message handles a reassembled message (spec §6). */
     private fun message(peer: String, msg: ByteArray, stream: Long) {
-        val a = try { Cbor.decode(msg).asList() } catch (e: Exception) { null } ?: return
-        if (a.size < 2) return
+        val a = try { Cbor.decode(msg).asList() } catch (e: Exception) { null }
+        if (a == null || a.size < 2) {
+            dropLog.note(Clock.nanos(), "message-malformed:$peer") { "${peer.take(8)} message of ${msg.size} bytes is not a list of 2+ items" }
+            return
+        }
         val ps = peerState(peer) ?: return
         when (a[0].asLong()) {
             0L -> { // call
@@ -1459,7 +1480,51 @@ class Node(
     private fun peerState(peer: String): PeerState? {
         peers[peer]?.let { return it }
         if (trust.get(peer) == null) return null
-        return PeerState(peer).also { peers[peer] = it }
+        return PeerState(peer).also {
+            it.st.drops.sink = { m -> log("${peer.take(8)} $m") }
+            peers[peer] = it
+        }
+    }
+
+    private val dropLog = DropLog { m -> log(m) }
+
+    /** loseAcksFrom makes us ignore the acks of a device until the pair is reset (tests: it keeps sending, but nothing of ours is acknowledged). */
+    internal fun loseAcksFrom(peer: String) = onLoop { peers[peer]?.st?.ignoreAcks = true }
+
+    /** pendingTo is the number of our parts for a device not acknowledged yet (tests). */
+    internal fun pendingTo(peer: String): Int = onLoop { peers[peer]?.st?.let { it.inflight.size + it.queue.size } ?: 0 }
+
+    /** bootOutFor is the boot id we tell a device (tests). */
+    internal fun bootOutFor(peer: String): Long = onLoop { peers[peer]?.let { bootFor(it) } ?: 0L }
+
+    private fun log(msg: String) {
+        val cb = onLog ?: return
+        try { callbacks.execute { cb(msg) } } catch (e: java.util.concurrent.RejectedExecutionException) { }
+    }
+
+    /** bootFor is the boot id we tell this device: the one chosen at a stall reset, else our own. */
+    private fun bootFor(ps: PeerState): Long = if (ps.bootOut != 0L) ps.bootOut else boot
+
+    /**
+     * stallReset does for one device what a restart of ours would: a new boot id for it, a reset
+     * of delivery, a new session. It sees the boot id change, resets its side and both count
+     * from 1 (spec §4.2). Nothing changes on the wire.
+     */
+    private fun stallReset(now: Long, peer: String, ps: PeerState) {
+        var nb: Long
+        do { nb = u32(randomBytes(4), 0) } while (nb == 0L || nb == bootFor(ps))
+        val inflight = ps.st.inflight.size
+        val sinceProgress = (now - ps.st.lastProgress) / SEC
+        ps.bootOut = nb
+        ps.stallAt = now
+        ps.heard = false // it has not heard this boot id yet: its first data is dropped until it has
+        ps.st.reset()
+        sessions.entries.removeIf { it.value.peer == peer } // data of an old session would carry the old numbers
+        current.remove(peer)
+        hs.entries.removeIf { !it.value.pair && it.value.peer == peer }
+        ps.lastInit = 0
+        log("${peer.take(8)} stall reset: $inflight parts unacknowledged for ${sinceProgress}s while the device is heard; new boot id for it")
+        wake()
     }
 
     private fun seen(ps: PeerState, from: Endpoint, now: Long, session: Long) {
@@ -1877,7 +1942,7 @@ class Node(
         while (pending.size >= 3) hs.remove(pending.removeAt(0))
         val h = Handshake(Pattern.IK, true, PROLOGUE.toByteArray(), id.key, rs = p.key)
         lastTs = maxOf(lastTs + 1, System.currentTimeMillis() * MS) // strictly newer than the last start
-        val msg1 = h.writeMessage(cat(be64(lastTs), be32(boot), first ?: ByteArray(0)))
+        val msg1 = h.writeMessage(cat(be64(lastTs), be32(bootFor(ps)), first ?: ByteArray(0)))
         val local = newIndex()
         hs[local] = PendingHs(false, h, now, peer = peer)
         val pkt = cat(byteArrayOf(P_INIT.toByte()), be32(local), msg1)
@@ -1911,6 +1976,12 @@ class Node(
             // nothing for 10 s while retransmitting: the session looks dead, start a new one
             if (!ps.st.idle() && now - s.lastRecv > 10 * SEC && ps.st.stuck()) {
                 current.remove(peer)
+                continue
+            }
+            // the device is heard but nothing of ours is acknowledged: its state of our delivery
+            // does not match ours. Reset the pair, at most once in STALL_RESET_GAP
+            if (ps.st.stalled(now) && (ps.stallAt == 0L || now - ps.stallAt >= STALL_RESET_GAP)) {
+                stallReset(now, peer, ps)
                 continue
             }
             val c = candidates(peer, ps, now, false)
